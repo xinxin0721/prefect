@@ -509,6 +509,124 @@ class TestIgnoreFilterEdgeCases:
         assert len(result.explicitly_excluded) >= 2
 
 
+class TestProjectRootScopedPatterns:
+    """Tests for project root .prefectignore patterns matching against project-root-relative paths."""
+
+    def test_project_root_pattern_matches_by_project_root_relative_path(self, tmp_path):
+        """Project root pattern with a path prefix should match files by project-root-relative path.
+
+        This is the core bug fix: a root .prefectignore with 'src/flows/*.secret'
+        must exclude 'src/flows/token.secret' even when flow_dir is 'src/flows/'.
+        """
+        project_root = tmp_path / "project"
+        project_root.mkdir()
+        (project_root / "pyproject.toml").write_text("[project]")
+        (project_root / ".prefectignore").write_text("src/flows/*.secret\n")
+
+        flow_dir = project_root / "src" / "flows"
+        flow_dir.mkdir(parents=True)
+
+        secret_file = flow_dir / "token.secret"
+        secret_file.touch()
+        flow_file = flow_dir / "flow.py"
+        flow_file.touch()
+
+        ignore_filter = IgnoreFilter(flow_dir)
+        result = ignore_filter.filter([secret_file, flow_file])
+
+        assert secret_file in result.excluded_by_ignore
+        assert flow_file in result.included_files
+
+    def test_flow_dir_pattern_still_matches_by_flow_dir_relative_path(self, tmp_path):
+        """Flow dir .prefectignore patterns should continue to match against flow-dir-relative paths."""
+        project_root = tmp_path / "project"
+        project_root.mkdir()
+        (project_root / "pyproject.toml").write_text("[project]")
+
+        flow_dir = project_root / "src" / "flows"
+        flow_dir.mkdir(parents=True)
+        (flow_dir / ".prefectignore").write_text("*.tmp\n")
+
+        tmp_file = flow_dir / "cache.tmp"
+        tmp_file.touch()
+        py_file = flow_dir / "flow.py"
+        py_file.touch()
+
+        ignore_filter = IgnoreFilter(flow_dir)
+        result = ignore_filter.filter([tmp_file, py_file])
+
+        assert tmp_file in result.excluded_by_ignore
+        assert py_file in result.included_files
+
+    def test_project_root_and_flow_dir_patterns_both_apply(self, tmp_path):
+        """Both project root and flow dir patterns should exclude their respective matches."""
+        project_root = tmp_path / "project"
+        project_root.mkdir()
+        (project_root / "pyproject.toml").write_text("[project]")
+        (project_root / ".prefectignore").write_text("src/flows/*.secret\n")
+
+        flow_dir = project_root / "src" / "flows"
+        flow_dir.mkdir(parents=True)
+        (flow_dir / ".prefectignore").write_text("*.tmp\n")
+
+        secret_file = flow_dir / "token.secret"
+        secret_file.touch()
+        tmp_file = flow_dir / "cache.tmp"
+        tmp_file.touch()
+        py_file = flow_dir / "flow.py"
+        py_file.touch()
+
+        ignore_filter = IgnoreFilter(flow_dir)
+        result = ignore_filter.filter([secret_file, tmp_file, py_file])
+
+        assert secret_file in result.excluded_by_ignore
+        assert tmp_file in result.excluded_by_ignore
+        assert py_file in result.included_files
+
+    def test_project_root_prefectignore_itself_excluded(self, tmp_path):
+        """The project root .prefectignore file should be auto-excluded from results."""
+        project_root = tmp_path / "project"
+        project_root.mkdir()
+        (project_root / "pyproject.toml").write_text("[project]")
+        (project_root / ".prefectignore").write_text("*.log\n")
+
+        flow_dir = project_root / "src" / "flows"
+        flow_dir.mkdir(parents=True)
+
+        root_ignore = project_root / ".prefectignore"
+        py_file = flow_dir / "flow.py"
+        py_file.touch()
+
+        ignore_filter = IgnoreFilter(flow_dir)
+        result = ignore_filter.filter([root_ignore, py_file])
+
+        assert root_ignore in result.excluded_by_ignore
+        assert py_file in result.included_files
+
+    def test_project_root_path_scoped_pattern_requires_full_path(self, tmp_path):
+        """A root pattern like 'src/flows/*.secret' should NOT match a file
+        just because its basename is 'token.secret' — the full project-root-relative
+        path must match."""
+        project_root = tmp_path / "project"
+        project_root.mkdir()
+        (project_root / "pyproject.toml").write_text("[project]")
+        # Pattern targets src/flows/ but file is in src/other/
+        (project_root / ".prefectignore").write_text("src/flows/*.secret\n")
+
+        other_dir = project_root / "src" / "other"
+        other_dir.mkdir(parents=True)
+
+        secret_file = other_dir / "token.secret"
+        secret_file.touch()
+
+        flow_dir = project_root / "src" / "other"
+        ignore_filter = IgnoreFilter(flow_dir)
+        result = ignore_filter.filter([secret_file])
+
+        # Should NOT be excluded — pattern is for src/flows/, not src/other/
+        assert secret_file in result.included_files
+
+
 class TestSensitivePatterns:
     """Tests for sensitive file pattern detection."""
 

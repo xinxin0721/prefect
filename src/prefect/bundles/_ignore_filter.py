@@ -87,6 +87,56 @@ def _read_ignore_file(path: Path) -> list[str]:
     return [line for line in lines if line.strip() and not line.startswith("#")]
 
 
+def _load_scoped_patterns(flow_dir: Path) -> list[tuple[list[str], Path]]:
+    """
+    Load patterns from cascading .prefectignore files with their base directories.
+
+    Each returned tuple contains (patterns, base_dir) where patterns should be
+    matched against paths relative to base_dir.
+
+    Load order:
+    1. Project root .prefectignore (matched against project-root-relative paths)
+    2. Flow directory .prefectignore (matched against flow-dir-relative paths)
+
+    Missing .prefectignore files emit debug log, not warning.
+
+    Args:
+        flow_dir: Flow file's directory.
+
+    Returns:
+        List of (patterns, base_dir) tuples.
+    """
+    scoped: list[tuple[list[str], Path]] = []
+
+    # 1. Find and load project root .prefectignore
+    project_root = find_project_root(flow_dir)
+    if project_root is not None:
+        project_ignore = project_root / ".prefectignore"
+        if project_ignore.exists():
+            logger.debug(f"Loading .prefectignore from project root: {project_ignore}")
+            patterns = _read_ignore_file(project_ignore)
+            if patterns:
+                scoped.append((patterns, project_root.resolve()))
+        else:
+            logger.debug(f"No .prefectignore found at project root: {project_root}")
+    else:
+        logger.debug(f"No project root found for: {flow_dir}")
+
+    # 2. Load flow directory .prefectignore (if different from project root)
+    flow_ignore = flow_dir / ".prefectignore"
+    if flow_ignore.exists():
+        # Only load if different from project root's .prefectignore
+        if project_root is None or flow_dir.resolve() != project_root.resolve():
+            logger.debug(f"Loading .prefectignore from flow directory: {flow_ignore}")
+            patterns = _read_ignore_file(flow_ignore)
+            if patterns:
+                scoped.append((patterns, flow_dir.resolve()))
+    else:
+        logger.debug(f"No .prefectignore found in flow directory: {flow_dir}")
+
+    return scoped
+
+
 def load_ignore_patterns(flow_dir: Path) -> list[str]:
     """
     Load patterns from cascading .prefectignore files.
@@ -104,29 +154,8 @@ def load_ignore_patterns(flow_dir: Path) -> list[str]:
         Combined list of pattern strings from all .prefectignore files.
     """
     patterns: list[str] = []
-
-    # 1. Find and load project root .prefectignore
-    project_root = find_project_root(flow_dir)
-    if project_root is not None:
-        project_ignore = project_root / ".prefectignore"
-        if project_ignore.exists():
-            logger.debug(f"Loading .prefectignore from project root: {project_ignore}")
-            patterns.extend(_read_ignore_file(project_ignore))
-        else:
-            logger.debug(f"No .prefectignore found at project root: {project_root}")
-    else:
-        logger.debug(f"No project root found for: {flow_dir}")
-
-    # 2. Load flow directory .prefectignore (if different from project root)
-    flow_ignore = flow_dir / ".prefectignore"
-    if flow_ignore.exists():
-        # Only load if different from project root's .prefectignore
-        if project_root is None or flow_dir.resolve() != project_root.resolve():
-            logger.debug(f"Loading .prefectignore from flow directory: {flow_ignore}")
-            patterns.extend(_read_ignore_file(flow_ignore))
-    else:
-        logger.debug(f"No .prefectignore found in flow directory: {flow_dir}")
-
+    for group_patterns, _ in _load_scoped_patterns(flow_dir):
+        patterns.extend(group_patterns)
     return patterns
 
 
@@ -155,14 +184,19 @@ class IgnoreFilter:
             flow_dir: Base directory for file collection (typically flow file's parent).
         """
         self.flow_dir = flow_dir.resolve()
-        self._spec: pathspec.GitIgnoreSpec | None = None
+        self._scoped_specs: list[tuple[pathspec.GitIgnoreSpec, Path]] = []
         self._load_patterns()
 
     def _load_patterns(self) -> None:
-        """Load patterns and compile into pathspec."""
-        patterns = load_ignore_patterns(self.flow_dir)
-        if patterns:
-            self._spec = pathspec.GitIgnoreSpec.from_lines(patterns)
+        """Load patterns and compile into scoped pathspecs.
+
+        Each spec is paired with its base directory so patterns from
+        the project root are matched against project-root-relative paths,
+        and flow directory patterns against flow-dir-relative paths.
+        """
+        for patterns, base_dir in _load_scoped_patterns(self.flow_dir):
+            spec = pathspec.GitIgnoreSpec.from_lines(patterns)
+            self._scoped_specs.append((spec, base_dir))
 
     def filter(
         self,
@@ -202,11 +236,19 @@ class IgnoreFilter:
                 result.excluded_by_ignore.append(file)
                 continue
 
-            # Check against ignore spec
+            # Check against each scoped ignore spec
             excluded = False
-            if self._spec is not None:
-                if self._spec.match_file(rel_path):
+            for spec, base_dir in self._scoped_specs:
+                try:
+                    spec_rel_path = str(file.relative_to(base_dir))
+                except ValueError:
+                    try:
+                        spec_rel_path = str(file.resolve().relative_to(base_dir))
+                    except ValueError:
+                        continue
+                if spec.match_file(spec_rel_path):
                     excluded = True
+                    break
 
             if excluded:
                 result.excluded_by_ignore.append(file)
