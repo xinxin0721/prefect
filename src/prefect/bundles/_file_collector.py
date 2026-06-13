@@ -568,6 +568,8 @@ def preview_collection(
         - patterns_matched: Dict of pattern -> match count
         - excluded_by_ignore: List of files excluded by .prefectignore
         - sensitive_warnings: List of warnings for sensitive files
+        - largest_files: Top 5 largest files, each with "path" and "size_bytes",
+          sorted by size_bytes descending. Empty list when no files matched.
     """
     collector = FileCollector(base_dir)
     result = collector.collect(patterns)
@@ -593,6 +595,17 @@ def preview_collection(
         size_kb = total_size / 1024
         size_human = f"{size_kb:.1f} KB"
 
+    # Build largest_files: top 5 by size, descending
+    file_sizes = [
+        {
+            "path": str(f.relative_to(base_dir.resolve())),
+            "size_bytes": f.stat().st_size,
+        }
+        for f in filter_result.included_files
+    ]
+    file_sizes.sort(key=lambda x: x["size_bytes"], reverse=True)
+    largest_files = file_sizes[:5]
+
     return {
         "files": [
             str(f.relative_to(base_dir.resolve())) for f in filter_result.included_files
@@ -607,6 +620,7 @@ def preview_collection(
             for f in filter_result.excluded_by_ignore
         ],
         "sensitive_warnings": sensitive,
+        "largest_files": largest_files,
     }
 
 
