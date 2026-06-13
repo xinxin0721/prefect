@@ -15,7 +15,72 @@ from prefect.utilities.annotations import NotSet
 if TYPE_CHECKING:
     from rich.console import Console
 
-from ._models import PrefectYamlModel
+from ._models import DeploymentConfig, PrefectYamlModel
+
+
+def _get_known_fields(model_class: type) -> set[str]:
+    """Return all accepted field names for a Pydantic model, including aliases."""
+    known: set[str] = set()
+    for field_name, field_info in model_class.model_fields.items():
+        known.add(field_name)
+        if field_info.alias and isinstance(field_info.alias, str):
+            known.add(field_info.alias)
+    return known
+
+
+def _check_unknown_fields(
+    raw: dict[str, Any],
+    *,
+    console: "Console",
+) -> dict[str, Any]:
+    """Check for unknown fields at the top level and in each deployment entry.
+
+    Prints warnings for any unrecognised keys and removes deployment entries
+    that contain unknown fields so they are not silently processed.
+
+    Build/push/pull step parameter dictionaries are *not* checked because they
+    carry arbitrary function kwargs.
+
+    Returns a (potentially modified) copy of *raw*.
+    """
+    known_top_level = _get_known_fields(PrefectYamlModel)
+    unknown_top_level = sorted(set(raw.keys()) - known_top_level)
+    if unknown_top_level:
+        console.print(
+            "Unknown top-level field(s) in config file: "
+            f"{', '.join(unknown_top_level)}\n"
+            "Valid top-level fields: "
+            f"{', '.join(sorted(known_top_level))}",
+            style="yellow",
+        )
+
+    deployments = raw.get("deployments", [])
+    if not isinstance(deployments, list):
+        return raw
+
+    known_deployment = _get_known_fields(DeploymentConfig)
+    valid_deployments: list[Any] = []
+    for idx, entry in enumerate(deployments):
+        if not isinstance(entry, dict):
+            valid_deployments.append(entry)
+            continue
+        unknown = sorted(set(entry.keys()) - known_deployment)
+        if unknown:
+            name = entry.get("name", f"#{idx}")
+            console.print(
+                f"Unknown field(s) in deployment '{name}': "
+                f"{', '.join(unknown)}. Skipping this deployment.\n"
+                "Valid deployment fields: "
+                f"{', '.join(sorted(known_deployment))}",
+                style="yellow",
+            )
+        else:
+            valid_deployments.append(entry)
+
+    if len(valid_deployments) != len(deployments):
+        raw = {**raw, "deployments": valid_deployments}
+
+    return raw
 
 
 def _format_validation_error(exc: ValidationError, raw_data: dict[str, Any]) -> str:
@@ -142,6 +207,10 @@ def _load_deploy_configs_and_actions(
             "Unable to parse the specified config file. Skipping.",
             style="yellow",
         )
+
+    # Warn about unknown fields and drop invalid deployment entries before
+    # Pydantic validation so that typos don't silently fall through.
+    raw = _check_unknown_fields(raw, console=console)
 
     try:
         model = PrefectYamlModel.model_validate(raw)
