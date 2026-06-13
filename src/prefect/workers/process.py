@@ -166,6 +166,7 @@ class ProcessWorker(
         """
         healthcheck_server = None
         healthcheck_thread = None
+        worker = None
         try:
             async with self as worker:
                 # wait for an initial heartbeat to configure the worker
@@ -232,7 +233,8 @@ class ProcessWorker(
                 healthcheck_thread.join()
                 self._logger.debug("Healthcheck server stopped.")
 
-        printer(f"Worker {worker.name!r} stopped!")
+            if worker is not None:
+                printer(f"Worker {worker.name!r} stopped!")
 
     async def run(
         self,

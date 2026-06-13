@@ -834,6 +834,7 @@ class BaseWorker(abc.ABC, Generic[C, V, R]):
         """
         healthcheck_server = None
         healthcheck_thread = None
+        worker = None
         try:
             async with self as worker:
                 # schedule the scheduled flow run polling loop
@@ -899,7 +900,8 @@ class BaseWorker(abc.ABC, Generic[C, V, R]):
                 healthcheck_thread.join()
                 self._logger.debug("Healthcheck server stopped.")
 
-        printer(f"Worker {worker.name!r} stopped!")
+            if worker is not None:
+                printer(f"Worker {worker.name!r} stopped!")
 
     @abc.abstractmethod
     async def run(

@@ -763,3 +763,65 @@ async def test_submit_adhoc_run_passes_worker_id_for_attribution(
     assert len(prepare_calls) == 1
     assert prepare_calls[0]["worker_id"] == worker.backend_id
     assert prepare_calls[0]["worker_name"] == worker.name
+
+
+class TestProcessWorkerStartFailure:
+    async def test_start_preserves_error_when_aenter_fails(
+        self,
+        process_work_pool: WorkPool,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """When __aenter__ raises, start() should propagate the original error,
+        not an UnboundLocalError from accessing an unbound worker variable."""
+        monkeypatch.setattr(
+            ProcessWorker,
+            "__aenter__",
+            AsyncMock(side_effect=RuntimeError("aenter failed")),
+        )
+        mock_stop_metrics = MagicMock()
+        monkeypatch.setattr(
+            "prefect.workers.process.stop_client_metrics_server",
+            mock_stop_metrics,
+        )
+        printer = MagicMock()
+
+        worker = ProcessWorker(work_pool_name=process_work_pool.name)
+        with pytest.raises(RuntimeError, match="aenter failed"):
+            await worker.start(run_once=True, printer=printer)
+
+        mock_stop_metrics.assert_called_once()
+        # "stopped" should NOT be printed since the worker was never initialized
+        for call in printer.call_args_list:
+            assert "stopped" not in str(call)
+
+    async def test_start_preserves_error_when_sync_with_backend_fails(
+        self,
+        process_work_pool: WorkPool,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """When the explicit sync_with_backend() fails after __aenter__
+        succeeds, start() should propagate the original error and still
+        print the stopped message since the worker was initialized."""
+        # First call (inside setup/__aenter__) succeeds; second call (the
+        # explicit one in start()) raises.
+        monkeypatch.setattr(
+            ProcessWorker,
+            "sync_with_backend",
+            AsyncMock(side_effect=[None, RuntimeError("sync failed")]),
+        )
+        mock_stop_metrics = MagicMock()
+        monkeypatch.setattr(
+            "prefect.workers.process.stop_client_metrics_server",
+            mock_stop_metrics,
+        )
+        printer = MagicMock()
+
+        worker = ProcessWorker(work_pool_name=process_work_pool.name)
+        with pytest.raises(BaseException) as exc_info:
+            await worker.start(run_once=True, printer=printer)
+
+        # Must NOT be UnboundLocalError — the original error must be preserved
+        assert not isinstance(exc_info.value, UnboundLocalError)
+        mock_stop_metrics.assert_called_once()
+        # "stopped" SHOULD be printed since the worker was initialized
+        assert any("stopped" in str(call) for call in printer.call_args_list)
