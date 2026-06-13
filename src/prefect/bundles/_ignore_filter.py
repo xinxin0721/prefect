@@ -3,12 +3,19 @@ Ignore filtering utilities for bundles.
 
 This module provides the IgnoreFilter class for filtering collected files
 through cascading .prefectignore patterns. It supports gitignore-style
-pattern syntax and cascades patterns from project root and flow directory.
+pattern syntax and cascades patterns from project root, parent directories,
+and flow directory.
 
 Key features:
-- Cascading .prefectignore loading (project root + flow directory)
+- Cascading .prefectignore loading (project root + intermediate parents
+  + flow directory)
+- Scoped pattern matching: each .prefectignore's patterns are evaluated
+  against paths relative to the directory that owns the file. A
+  project-root rule like ``src/flows/*.secret`` is therefore matched
+  against the project-root-relative path, not silently re-interpreted
+  relative to the flow directory where it would never match.
 - gitignore-compatible pattern matching via pathspec.GitIgnoreSpec
-- Auto-exclusion of .prefectignore file itself
+- Auto-exclusion of .prefectignore files themselves
 - Warnings for explicit includes that are excluded by ignore patterns
 """
 
@@ -134,9 +141,24 @@ class IgnoreFilter:
     """
     Filters collected files through .prefectignore patterns.
 
-    Loads patterns from cascading .prefectignore files (project root
-    and flow directory) and provides filtering via gitignore-style
-    pattern matching.
+    Loads patterns from cascading .prefectignore files (project root,
+    intermediate parent directories, and flow directory) and provides
+    filtering via gitignore-style pattern matching.
+
+    Pattern matching is scoped to the directory that owns the
+    ``.prefectignore`` file:
+
+    * Patterns from the project-root ``.prefectignore`` are matched against
+      paths relative to the project root, so a rule like
+      ``src/flows/*.secret`` correctly targets files at that project-root
+      relative path even when the flow itself lives under ``src/flows``.
+    * Patterns from each intermediate parent's ``.prefectignore`` (a
+      directory strictly between the project root and the flow directory)
+      are matched against paths relative to that parent directory.
+    * Patterns from the flow directory's ``.prefectignore`` continue to be
+      matched against paths relative to the flow directory.
+
+    A file is excluded if it is matched by any scope's spec.
 
     Usage:
         filter = IgnoreFilter(Path("/project/flows"))
@@ -144,7 +166,8 @@ class IgnoreFilter:
         for file in result.included_files:
             print(file)
 
-    The .prefectignore file itself is always auto-excluded from results.
+    Any .prefectignore file encountered in the filtered list is always
+    auto-excluded from results.
     """
 
     def __init__(self, flow_dir: Path) -> None:
@@ -155,14 +178,93 @@ class IgnoreFilter:
             flow_dir: Base directory for file collection (typically flow file's parent).
         """
         self.flow_dir = flow_dir.resolve()
-        self._spec: pathspec.GitIgnoreSpec | None = None
+        self.project_root: Path | None = find_project_root(self.flow_dir)
+        # List of (base_dir, spec) for project-root and intermediate-parent
+        # .prefectignore files; each spec is matched against paths relative
+        # to its own base_dir.
+        self._project_specs: list[tuple[Path, pathspec.GitIgnoreSpec]] = []
+        # Spec for the flow-directory .prefectignore; matched against paths
+        # relative to flow_dir.
+        self._flow_spec: pathspec.GitIgnoreSpec | None = None
         self._load_patterns()
 
     def _load_patterns(self) -> None:
-        """Load patterns and compile into pathspec."""
-        patterns = load_ignore_patterns(self.flow_dir)
-        if patterns:
-            self._spec = pathspec.GitIgnoreSpec.from_lines(patterns)
+        """Load patterns per scope and compile pathspecs.
+
+        Each ``.prefectignore`` file is compiled into its own pathspec
+        paired with the directory that owns it, so that patterns are
+        evaluated against paths relative to that directory:
+
+        * Project-root ``.prefectignore`` -> matched against project-root
+          relative paths.
+        * Each intermediate parent's ``.prefectignore`` (a directory
+          strictly between the project root and the flow directory) ->
+          matched against paths relative to that parent directory.
+        * Flow-directory ``.prefectignore`` -> matched against flow-dir
+          relative paths.
+        """
+        self._project_specs: list[tuple[Path, pathspec.GitIgnoreSpec]] = []
+
+        # 1. Project root .prefectignore
+        if self.project_root is not None:
+            project_ignore = self.project_root / ".prefectignore"
+            if project_ignore.exists():
+                logger.debug(
+                    f"Loading .prefectignore from project root: {project_ignore}"
+                )
+                patterns = _read_ignore_file(project_ignore)
+                if patterns:
+                    self._project_specs.append(
+                        (
+                            self.project_root,
+                            pathspec.GitIgnoreSpec.from_lines(patterns),
+                        )
+                    )
+            else:
+                logger.debug(
+                    f"No .prefectignore found at project root: {self.project_root}"
+                )
+
+            # Intermediate parents between project root and flow_dir may
+            # each carry their own .prefectignore. Patterns in each are
+            # evaluated against paths relative to THAT parent.
+            for parent in self.flow_dir.parents:
+                if parent.resolve() == self.project_root.resolve():
+                    break
+                parent_ignore = parent / ".prefectignore"
+                if parent_ignore.exists():
+                    logger.debug(
+                        f"Loading .prefectignore from parent directory: {parent_ignore}"
+                    )
+                    patterns = _read_ignore_file(parent_ignore)
+                    if patterns:
+                        self._project_specs.append(
+                            (parent, pathspec.GitIgnoreSpec.from_lines(patterns))
+                        )
+        else:
+            logger.debug(f"No project root found for: {self.flow_dir}")
+
+        # 2. Flow directory .prefectignore (only if not the same dir as project root)
+        flow_patterns: list[str] = []
+        flow_ignore = self.flow_dir / ".prefectignore"
+        if flow_ignore.exists():
+            if (
+                self.project_root is None
+                or self.flow_dir.resolve() != self.project_root.resolve()
+            ):
+                logger.debug(f"Loading .prefectignore from flow directory: {flow_ignore}")
+                flow_patterns.extend(_read_ignore_file(flow_ignore))
+            else:
+                # flow_dir IS the project root - reuse project-root patterns
+                # so flow-dir-relative matching also works in this case.
+                project_ignore = self.project_root / ".prefectignore"
+                if project_ignore.exists():
+                    flow_patterns.extend(_read_ignore_file(project_ignore))
+        else:
+            logger.debug(f"No .prefectignore found in flow directory: {self.flow_dir}")
+
+        if flow_patterns:
+            self._flow_spec = pathspec.GitIgnoreSpec.from_lines(flow_patterns)
 
     def filter(
         self,
@@ -175,7 +277,7 @@ class IgnoreFilter:
         Args:
             files: List of file paths to filter.
             explicit_patterns: Optional list of patterns that the user explicitly
-                included. If a file matches both an explicit pattern AND is
+                included. If a file matches both an explicit pattern and is
                 excluded by .prefectignore, a warning is added to explicitly_excluded.
 
         Returns:
@@ -186,37 +288,70 @@ class IgnoreFilter:
         explicit_patterns = explicit_patterns or []
 
         for file in files:
-            # Make path relative to flow_dir for pattern matching
+            # Compute path relative to flow_dir (for flow-scope patterns).
             try:
-                rel_path = str(file.relative_to(self.flow_dir))
+                flow_rel_path = str(file.relative_to(self.flow_dir))
             except ValueError:
-                # File not under flow_dir - try with resolved paths
                 try:
-                    rel_path = str(file.resolve().relative_to(self.flow_dir))
+                    flow_rel_path = str(file.resolve().relative_to(self.flow_dir))
                 except ValueError:
-                    # Can't make relative - just use name
-                    rel_path = file.name
+                    flow_rel_path = file.name
 
-            # Auto-exclude .prefectignore files (hardcoded behavior)
-            if rel_path.endswith(".prefectignore") or file.name == ".prefectignore":
+            # Auto-exclude .prefectignore files (hardcoded behavior).
+            # Covers the file from any scope (flow dir, project root, or
+            # intermediate parents) - the rel_path endswith check catches
+            # nested ones; the name check catches the file at any scope's
+            # base directory.
+            if flow_rel_path.endswith(".prefectignore") or file.name == ".prefectignore":
                 result.excluded_by_ignore.append(file)
                 continue
 
-            # Check against ignore spec
+            # A file is excluded if ANY scope's spec matches it using the
+            # path relative to that scope's directory.
             excluded = False
-            if self._spec is not None:
-                if self._spec.match_file(rel_path):
+            matched_scope_rel_path: str | None = None
+            for base_dir, spec in self._project_specs:
+                try:
+                    rel = str(file.relative_to(base_dir))
+                except ValueError:
+                    try:
+                        rel = str(file.resolve().relative_to(base_dir))
+                    except ValueError:
+                        rel = file.name
+                if spec.match_file(rel):
                     excluded = True
+                    matched_scope_rel_path = rel
+                    break
+
+            if not excluded and self._flow_spec is not None:
+                if self._flow_spec.match_file(flow_rel_path):
+                    excluded = True
+                    matched_scope_rel_path = flow_rel_path
 
             if excluded:
                 result.excluded_by_ignore.append(file)
 
-                # Check if this file was explicitly included by user
+                # Check if this file was explicitly included by user -
+                # try both the flow-relative path and the matched-scope
+                # path so warnings fire regardless of which scope excluded
+                # the file.
+                display_path = (
+                    matched_scope_rel_path
+                    if matched_scope_rel_path is not None
+                    else flow_rel_path
+                )
                 for pattern in explicit_patterns:
-                    # Check if the explicit pattern matches this file
-                    if self._matches_explicit_pattern(rel_path, pattern):
+                    if self._matches_explicit_pattern(
+                        flow_rel_path, pattern
+                    ) or (
+                        matched_scope_rel_path is not None
+                        and matched_scope_rel_path != flow_rel_path
+                        and self._matches_explicit_pattern(
+                            matched_scope_rel_path, pattern
+                        )
+                    ):
                         result.explicitly_excluded.append(
-                            f"File '{rel_path}' was explicitly included but is "
+                            f"File '{display_path}' was explicitly included but is "
                             f"excluded by .prefectignore. Edit .prefectignore to include it."
                         )
                         break
