@@ -1527,3 +1527,63 @@ class TestPreviewCollection:
         result = preview_collection(tmp_path, ["*.py", "*.yaml"])
 
         assert result["sensitive_warnings"] == []
+
+    def test_preview_collection_largest_files_sorted_descending(self, tmp_path):
+        """Test largest_files returns files sorted by size descending."""
+        from prefect.bundles._file_collector import preview_collection
+
+        (tmp_path / "small.txt").write_text("a")  # 1 byte
+        (tmp_path / "medium.txt").write_text("a" * 100)  # 100 bytes
+        (tmp_path / "large.txt").write_text("a" * 1000)  # 1000 bytes
+
+        result = preview_collection(tmp_path, ["*.txt"])
+
+        largest = result["largest_files"]
+        assert len(largest) == 3
+        assert largest[0]["path"] == "large.txt"
+        assert largest[0]["size_bytes"] == 1000
+        assert largest[1]["path"] == "medium.txt"
+        assert largest[1]["size_bytes"] == 100
+        assert largest[2]["path"] == "small.txt"
+        assert largest[2]["size_bytes"] == 1
+
+    def test_preview_collection_largest_files_caps_at_five(self, tmp_path):
+        """Test largest_files returns at most 5 entries."""
+        from prefect.bundles._file_collector import preview_collection
+
+        for i in range(7):
+            (tmp_path / f"file{i}.txt").write_text("x" * (i + 1) * 10)
+
+        result = preview_collection(tmp_path, ["*.txt"])
+
+        largest = result["largest_files"]
+        assert len(largest) == 5
+        # Verify descending order
+        sizes = [entry["size_bytes"] for entry in largest]
+        assert sizes == sorted(sizes, reverse=True)
+        # Smallest two files should not appear
+        paths = [entry["path"] for entry in largest]
+        assert "file0.txt" not in paths
+        assert "file1.txt" not in paths
+
+    def test_preview_collection_largest_files_empty_when_no_files(self, tmp_path):
+        """Test largest_files is empty list when no files match."""
+        from prefect.bundles._file_collector import preview_collection
+
+        result = preview_collection(tmp_path, ["*.nonexistent"])
+
+        assert result["largest_files"] == []
+
+    def test_preview_collection_largest_files_excludes_ignored(self, tmp_path):
+        """Test largest_files does not include files excluded by .prefectignore."""
+        from prefect.bundles._file_collector import preview_collection
+
+        (tmp_path / ".prefectignore").write_text("*.log")
+        (tmp_path / "small.py").write_text("x")  # 1 byte
+        (tmp_path / "huge.log").write_text("x" * 10000)  # ignored
+
+        result = preview_collection(tmp_path, ["*.py", "*.log"])
+
+        largest = result["largest_files"]
+        assert len(largest) == 1
+        assert largest[0]["path"] == "small.py"

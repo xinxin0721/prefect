@@ -568,22 +568,33 @@ def preview_collection(
         - patterns_matched: Dict of pattern -> match count
         - excluded_by_ignore: List of files excluded by .prefectignore
         - sensitive_warnings: List of warnings for sensitive files
+        - largest_files: Top 5 largest files, each with 'path' and 'size_bytes',
+          sorted by size descending. Empty list if no files matched.
     """
     collector = FileCollector(base_dir)
     result = collector.collect(patterns)
+    resolved_base = base_dir.resolve()
 
     # Apply ignore filtering
     ignore_filter = IgnoreFilter(base_dir)
     filter_result = ignore_filter.filter(result.files, explicit_patterns=patterns)
 
     # Check for sensitive files in included files
-    sensitive = check_sensitive_files(filter_result.included_files, base_dir.resolve())
+    sensitive = check_sensitive_files(filter_result.included_files, resolved_base)
 
     # Emit batched warning for excluded files
-    emit_excluded_warning(filter_result.excluded_by_ignore, base_dir.resolve())
+    emit_excluded_warning(filter_result.excluded_by_ignore, resolved_base)
 
-    # Calculate total size from included files only
-    total_size = sum(f.stat().st_size for f in filter_result.included_files)
+    # Calculate file sizes (stat once per file)
+    file_sizes = [(f, f.stat().st_size) for f in filter_result.included_files]
+    total_size = sum(size for _, size in file_sizes)
+
+    # Top 5 largest files by size
+    sorted_by_size = sorted(file_sizes, key=lambda x: x[1], reverse=True)[:5]
+    largest_files = [
+        {"path": str(f.relative_to(resolved_base)), "size_bytes": size}
+        for f, size in sorted_by_size
+    ]
 
     # Format human-readable size
     size_mb = total_size / (1024 * 1024)
@@ -595,7 +606,7 @@ def preview_collection(
 
     return {
         "files": [
-            str(f.relative_to(base_dir.resolve())) for f in filter_result.included_files
+            str(f.relative_to(resolved_base)) for f in filter_result.included_files
         ],
         "file_count": len(filter_result.included_files),
         "total_size": total_size,
@@ -603,10 +614,11 @@ def preview_collection(
         "warnings": result.warnings + filter_result.explicitly_excluded,
         "patterns_matched": {p: len(fs) for p, fs in result.patterns_matched.items()},
         "excluded_by_ignore": [
-            str(f.relative_to(base_dir.resolve()))
+            str(f.relative_to(resolved_base))
             for f in filter_result.excluded_by_ignore
         ],
         "sensitive_warnings": sensitive,
+        "largest_files": largest_files,
     }
 
 
