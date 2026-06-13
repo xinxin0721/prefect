@@ -340,7 +340,24 @@ class FileCollector:
 
         Returns:
             List of collected file paths matching the pattern.
+
+        Raises:
+            PathValidationError: If pattern uses absolute paths or directory traversal.
         """
+        # Validate glob pattern input (reuse existing path validation)
+        validate_path_input(pattern)
+
+        # Check for parent directory traversal in glob pattern
+        normalized = normalize_path_separator(pattern)
+        if ".." in Path(normalized).parts:
+            raise PathValidationError(
+                input_path=pattern,
+                resolved_path=None,
+                error_type="traversal",
+                message=f"Path traversal detected in glob pattern: {pattern!r}",
+                suggestion="Use patterns within the flow file's directory (e.g., '**/*.py')",
+            )
+
         # Compile the pattern using gitignore-style matching
         spec = pathspec.PathSpec.from_lines("gitwildmatch", [pattern])
 

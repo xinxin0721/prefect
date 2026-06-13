@@ -854,6 +854,38 @@ class TestFileCollectorGlob:
         assert len(result.files) == 1
         assert result.files[0].name == "data.json"
 
+    def test_collect_glob_traversal_raises_error(self, tmp_path):
+        """Test that glob with parent directory traversal raises PathValidationError."""
+        collector = FileCollector(tmp_path)
+
+        with pytest.raises(PathValidationError) as exc_info:
+            collector.collect(["../*.py"])
+
+        assert exc_info.value.error_type == "traversal"
+
+    def test_collect_glob_absolute_path_raises_error(self, tmp_path):
+        """Test that glob with absolute path raises PathValidationError."""
+        collector = FileCollector(tmp_path)
+
+        with pytest.raises(PathValidationError) as exc_info:
+            collector.collect(["/tmp/*.py"])
+
+        assert exc_info.value.error_type == "absolute"
+
+    def test_collect_glob_valid_recursive_pattern(self, tmp_path):
+        """Test that valid recursive glob pattern works within base_dir."""
+        sub = tmp_path / "pkg"
+        sub.mkdir()
+        (sub / "mod.py").write_text("# module")
+        (tmp_path / "top.py").write_text("# top")
+
+        collector = FileCollector(tmp_path)
+        result = collector.collect(["**/*.py"])
+
+        file_names = {f.name for f in result.files}
+        assert "mod.py" in file_names
+        assert result.warnings == []
+
 
 class TestFileCollectorNegation:
     """Tests for FileCollector negation pattern support."""
