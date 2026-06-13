@@ -136,6 +136,65 @@ class TestBuildxBuildImage:
         with pytest.raises(BuildError, match="build failed"):
             buildx_build_image(context=tmp_path, tag="test:latest")
 
+    @patch("prefect._internal.buildx.python_on_whales")
+    def test_build_error_includes_build_params(self, mock_pow, tmp_path: Path):
+        """Single-platform local build failure includes diagnostic context."""
+        mock_pow.exceptions.DockerException = Exception
+        mock_pow.docker.buildx.build.side_effect = Exception("layer sha256:dead gone")
+
+        with pytest.raises(BuildError) as exc_info:
+            buildx_build_image(
+                context=tmp_path,
+                dockerfile="Custom.Dockerfile",
+                tag="myapp:v1",
+                platform="linux/amd64",
+                secrets=["id=mysecret,src=secret.txt"],
+                cache_from=["type=registry,ref=reg/img:cache"],
+            )
+
+        msg = str(exc_info.value)
+        # Original error preserved
+        assert "layer sha256:dead gone" in msg
+        # Safe build params included
+        assert str(tmp_path) in msg
+        assert "Custom.Dockerfile" in msg
+        assert "myapp:v1" in msg
+        assert "linux/amd64" in msg
+        assert "push=False" in msg
+        # Sensitive params: only names, never values
+        assert "also set: secrets, cache_from" in msg
+        assert "mysecret" not in msg
+        assert "secret.txt" not in msg
+        assert "reg/img:cache" not in msg
+
+    @patch("prefect._internal.buildx.python_on_whales")
+    def test_build_error_includes_build_params_multi_platform(
+        self, mock_pow, tmp_path: Path
+    ):
+        """Multi-platform push failure includes platforms and push flag."""
+        mock_pow.exceptions.DockerException = Exception
+        mock_pow.docker.buildx.build.side_effect = Exception("manifest unknown")
+
+        with pytest.raises(BuildError) as exc_info:
+            buildx_build_image(
+                context=tmp_path,
+                tag="registry/repo:latest",
+                platforms=["linux/amd64", "linux/arm64"],
+                push=True,
+                ssh="default",
+                cache_to=["type=inline"],
+            )
+
+        msg = str(exc_info.value)
+        assert "manifest unknown" in msg
+        assert "linux/amd64" in msg
+        assert "linux/arm64" in msg
+        assert "push=True" in msg
+        # Sensitive params: only names, never values
+        assert "also set: ssh, cache_to" in msg
+        assert "default" not in msg
+        assert "type=inline" not in msg
+
     def test_requires_context(self):
         with pytest.raises(ValueError, match="context required"):
             buildx_build_image(context=None, tag="test:latest")

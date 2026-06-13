@@ -165,7 +165,21 @@ def _buildx_build_once(
     try:
         output = python_on_whales.docker.buildx.build(**build_kwargs)
     except python_on_whales.exceptions.DockerException as e:
-        raise BuildError(str(e)) from e
+        diag_parts = [
+            f"context={context}",
+            f"dockerfile={dockerfile}",
+            f"tags={tags}",
+            f"platforms={platforms}",
+            f"push={push}",
+        ]
+        diag = ", ".join(diag_parts)
+        redacted = [
+            k for k in ("secrets", "ssh", "cache_from", "cache_to") if k in kwargs
+        ]
+        if redacted:
+            diag += f" (also set: {', '.join(redacted)})"
+        logger.warning("Buildx build failed [%s]: %s", diag, e)
+        raise BuildError(f"{e}\n\nBuild parameters: {diag}") from e
 
     # When push=True with multi-platform, python-on-whales returns None
     # (the image exists only in the registry, not locally).
