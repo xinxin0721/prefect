@@ -269,6 +269,18 @@ async def run_steps(
                 logger=logger,
             )
         except Exception as exc:
+            # Add exception details to the failure event payload.
+            # Use the fully-qualified type name so operators can identify the
+            # error class without needing to reproduce the failure.
+            exc_type = type(exc)
+            exc_module = exc_type.__module__
+            serialized_step["exception_type"] = (
+                f"{exc_module}.{exc_type.__qualname__}"
+                if exc_module != "builtins"
+                else exc_type.__qualname__
+            )
+            serialized_step["exception_message"] = str(exc)
+
             # Emit failure event for this step
             await _emit_pull_step_event(
                 serialized_step,

@@ -478,7 +478,7 @@ class TestRunSteps:
         assert first_payload["id"] == "step-one"
         assert first_payload["index"] == 0
 
-        # Second event should be failure
+        # Second event should be failure with exception details
         second_event = events[1]
         assert second_event.event == "prefect.flow-run.pull-step.failed"
         second_payload = second_event.payload
@@ -486,6 +486,8 @@ class TestRunSteps:
         assert second_payload["index"] == 1
         assert second_payload["step_name"] == "run_shell_script"
         assert second_payload["inputs"]["script"] == "boom"
+        assert second_payload["exception_type"] == "RuntimeError"
+        assert second_payload["exception_message"] == "explode"
 
     @pytest.mark.usefixtures("clean_asserting_events_client")
     async def test_run_steps_does_not_expose_secrets_in_event(
@@ -568,6 +570,95 @@ class TestRunSteps:
         assert "my-secret-api-key" not in str(payload)
         assert "secret-password" not in str(payload)
         assert "super-secret-value" not in str(payload)
+
+    @pytest.mark.usefixtures("clean_asserting_events_client")
+    async def test_run_steps_failed_event_does_not_expose_secrets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Failed event payload must carry exception_type and exception_message
+        but must NOT contain resolved Secret block, Prefect variable, or
+        environment variable values."""
+        from prefect.events.clients import AssertingEventsClient
+
+        flow_run_id = str(uuid.uuid4())
+        monkeypatch.setenv("PREFECT__FLOW_RUN_ID", flow_run_id)
+        monkeypatch.setenv("DEPLOY_TOKEN", "env-token-value")
+        monkeypatch.setattr(
+            "prefect.events.clients.PrefectEventsClient",
+            AssertingEventsClient,
+        )
+
+        secret_name = f"deploy-key-{uuid.uuid4()}"
+        await Secret(value="super-secret-key").save(name=secret_name)
+
+        async with get_client() as client:
+            await client._client.post(
+                "/variables/",
+                json={"name": "deploy_var", "value": "variable-secret-value"},
+            )
+
+        def failing_step(
+            *, repo: str, token: str, api_key: str, env_val: str
+        ) -> dict[str, Any]:
+            raise ValueError("clone failed: repository not found")
+
+        monkeypatch.setattr(
+            "prefect.deployments.steps.run_shell_script",
+            failing_step,
+        )
+
+        steps = [
+            {
+                "prefect.deployments.steps.run_shell_script": {
+                    "repo": "https://github.com/org/repo.git",
+                    "token": f"{{{{ prefect.blocks.secret.{secret_name} }}}}",
+                    "api_key": "{{ $DEPLOY_TOKEN }}",
+                    "env_val": "{{ prefect.variables.deploy_var }}",
+                    "id": "failing-clone",
+                }
+            }
+        ]
+
+        with pytest.raises(StepExecutionError):
+            await run_steps(steps, {})
+
+        events = [
+            e
+            for client in AssertingEventsClient.all
+            if hasattr(client, "events")
+            for e in client.events
+            if f"prefect.flow-run.{flow_run_id}" in str(e.resource)
+        ]
+        assert len(events) == 1
+        event = events[0]
+        assert event.event == "prefect.flow-run.pull-step.failed"
+
+        payload = event.payload
+
+        # Exception details are present
+        assert payload["exception_type"] == "ValueError"
+        assert payload["exception_message"] == "clone failed: repository not found"
+
+        # Step metadata is present
+        assert payload["index"] == 0
+        assert payload["id"] == "failing-clone"
+        assert payload["qualified_name"] == (
+            "prefect.deployments.steps.run_shell_script"
+        )
+
+        # Inputs contain raw template strings, NOT resolved values
+        inputs = payload["inputs"]
+        assert inputs["token"] == (
+            f"{{{{ prefect.blocks.secret.{secret_name} }}}}"
+        )
+        assert inputs["api_key"] == "{{ $DEPLOY_TOKEN }}"
+        assert inputs["env_val"] == "{{ prefect.variables.deploy_var }}"
+
+        # Resolved secret values must not appear anywhere in the payload
+        payload_str = str(payload)
+        assert "super-secret-key" not in payload_str
+        assert "env-token-value" not in payload_str
+        assert "variable-secret-value" not in payload_str
 
     @pytest.mark.usefixtures("clean_asserting_events_client")
     async def test_run_steps_includes_deployment_as_related_resource(
