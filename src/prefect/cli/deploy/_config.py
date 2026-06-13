@@ -17,6 +17,47 @@ if TYPE_CHECKING:
 
 from ._models import PrefectYamlModel
 
+# Valid YAML keys for the top-level prefect.yaml document.
+# Uses the *YAML* form of aliased fields (e.g. "prefect-version", not
+# "prefect_version").
+_VALID_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        "prefect-version",
+        "name",
+        "build",
+        "push",
+        "pull",
+        "deployments",
+    }
+)
+
+# Valid keys inside each deployment item.
+# These are the Python field names of ``DeploymentConfig``; they happen to
+# coincide with the expected YAML keys (no aliases are defined).
+_VALID_DEPLOYMENT_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "version",
+        "version_type",
+        "tags",
+        "description",
+        "schedule",
+        "schedules",
+        "paused",
+        "concurrency_limit",
+        "flow_name",
+        "entrypoint",
+        "parameters",
+        "enforce_parameter_schema",
+        "build",
+        "push",
+        "pull",
+        "work_pool",
+        "triggers",
+        "sla",
+    }
+)
+
 
 def _format_validation_error(exc: ValidationError, raw_data: dict[str, Any]) -> str:
     """Format Pydantic validation errors into user-friendly messages."""
@@ -112,6 +153,65 @@ def _merge_with_default_deploy_config(deploy_config: dict[str, Any]) -> dict[str
     return deploy_config
 
 
+def _detect_and_remove_unknown_fields(
+    raw: dict[str, Any],
+    *,
+    console: "Console",
+) -> dict[str, Any]:
+    """Detect and remove unknown top-level and deployment-level fields.
+
+    Displays a yellow warning for every unknown field found, naming the field
+    and (for deployment items) the deployment name or index.  Unknown keys are
+    then removed from *raw* so that downstream Pydantic validation (which uses
+    ``extra="ignore"``) can still succeed for the *known* fields.
+
+    Build / push / pull **action-step** parameter dicts are *not* inspected —
+    those are function-argument namespaces that legitimately carry arbitrary
+    user-defined keys.
+
+    Returns the (mutated) *raw* dict for convenience.
+    """
+    # --- top-level unknown keys -------------------------------------------
+    unknown_top_level = set(raw.keys()) - _VALID_TOP_LEVEL_KEYS
+    if unknown_top_level:
+        console.print(
+            "Unknown top-level field(s) in config file: "
+            + ", ".join(sorted(unknown_top_level))
+            + ". These will be ignored.\n"
+            "For valid prefect.yaml fields, see: "
+            "https://docs.prefect.io/v3/how-to-guides/deployments/prefect-yaml",
+            style="yellow",
+        )
+        for key in unknown_top_level:
+            del raw[key]
+
+    # --- per-deployment unknown keys --------------------------------------
+    deployments = raw.get("deployments")
+    if isinstance(deployments, list):
+        for idx, dep in enumerate(deployments):
+            if not isinstance(dep, dict):
+                continue
+            unknown_dep = set(dep.keys()) - _VALID_DEPLOYMENT_KEYS
+            if unknown_dep:
+                dep_label = dep.get("name", f"#{idx}")
+                console.print(
+                    f"Unknown field(s) in deployment '{dep_label}': "
+                    + ", ".join(sorted(unknown_dep))
+                    + ". This deployment will be skipped.\n"
+                    "For valid deployment fields and examples, go to: "
+                    "https://docs.prefect.io/v3/concepts/deployments#deployment-schema",
+                    style="yellow",
+                )
+
+        raw["deployments"] = [
+            dep
+            for dep in deployments
+            if isinstance(dep, dict) and not (set(dep.keys()) - _VALID_DEPLOYMENT_KEYS)
+        ]
+
+    return raw
+
+
 def _load_deploy_configs_and_actions(
     prefect_file: Path,
     *,
@@ -142,6 +242,9 @@ def _load_deploy_configs_and_actions(
             "Unable to parse the specified config file. Skipping.",
             style="yellow",
         )
+
+    # Detect typos / unknown keys *before* Pydantic silently drops them.
+    raw = _detect_and_remove_unknown_fields(raw, console=console)
 
     try:
         model = PrefectYamlModel.model_validate(raw)
