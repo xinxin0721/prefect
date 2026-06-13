@@ -129,10 +129,45 @@ def buildx_build_image(
                 )
                 time.sleep(delay)
             else:
+                logger.warning("Buildx build failed: %s", e)
                 raise
 
     assert last_error is not None
+    logger.warning("Buildx build failed: %s", last_error)
     raise last_error
+
+
+# Keys whose values must never appear in error messages or logs because they
+# may contain credentials or other sensitive information.
+_SENSITIVE_BUILD_KWARGS = frozenset({"secrets", "ssh", "cache_from", "cache_to"})
+
+
+def _format_build_diagnostics(
+    context: Path,
+    dockerfile: str,
+    tags: list[str],
+    platforms: Optional[list[str]],
+    push: bool,
+    extra_kwargs: dict[str, Any],
+) -> str:
+    """Return a human-readable summary of build inputs for error messages.
+
+    Sensitive keys (*secrets*, *ssh*, *cache_from*, *cache_to*) are listed by
+    name only — their values are redacted to ``"<redacted>"``.
+    """
+    parts = [
+        f"context={context}",
+        f"dockerfile={dockerfile}",
+        f"tags={tags}",
+        f"platforms={platforms}",
+        f"push={push}",
+    ]
+    for key in sorted(extra_kwargs):
+        if key in _SENSITIVE_BUILD_KWARGS:
+            parts.append(f"{key}=<redacted>")
+        else:
+            parts.append(f"{key}={extra_kwargs[key]!r}")
+    return ", ".join(parts)
 
 
 def _buildx_build_once(
@@ -165,7 +200,15 @@ def _buildx_build_once(
     try:
         output = python_on_whales.docker.buildx.build(**build_kwargs)
     except python_on_whales.exceptions.DockerException as e:
-        raise BuildError(str(e)) from e
+        diag = _format_build_diagnostics(
+            context=context,
+            dockerfile=dockerfile,
+            tags=tags,
+            platforms=platforms,
+            push=push,
+            extra_kwargs=kwargs,
+        )
+        raise BuildError(f"{e}\nBuild inputs: {diag}") from e
 
     # When push=True with multi-platform, python-on-whales returns None
     # (the image exists only in the registry, not locally).
