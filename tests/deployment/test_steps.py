@@ -570,6 +570,96 @@ class TestRunSteps:
         assert "super-secret-value" not in str(payload)
 
     @pytest.mark.usefixtures("clean_asserting_events_client")
+    async def test_run_steps_includes_exception_info_in_failed_event_without_exposing_secrets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        from prefect.events.clients import AssertingEventsClient
+
+        flow_run_id = str(uuid.uuid4())
+        monkeypatch.setenv("PREFECT__FLOW_RUN_ID", flow_run_id)
+        monkeypatch.setenv("SECRET_ENV_VAR", "super-secret-value")
+        monkeypatch.setattr(
+            "prefect.events.clients.PrefectEventsClient",
+            AssertingEventsClient,
+        )
+
+        api_key_name = f"api-key-{uuid.uuid4()}"
+        await Secret(value="my-secret-api-key").save(name=api_key_name)
+
+        db_password_name = f"db_password_{uuid.uuid4()}"
+        async with get_client() as client:
+            await client._client.post(
+                "/variables/",
+                json={"name": db_password_name, "value": "secret-password"},
+            )
+
+        def failing_step(
+            *, script: str, api_key: str, password: str, env_secret: str
+        ) -> dict[str, str]:
+            # Verify secrets were resolved (proving the step received real values)
+            assert api_key == "my-secret-api-key"
+            assert password == "secret-password"
+            assert env_secret == "super-secret-value"
+            raise RuntimeError("step execution failed")
+
+        monkeypatch.setattr(
+            "prefect.deployments.steps.run_shell_script",
+            failing_step,
+        )
+
+        steps = [
+            {
+                "prefect.deployments.steps.run_shell_script": {
+                    "script": "echo 'test'",
+                    "api_key": f"{{{{ prefect.blocks.secret.{api_key_name} }}}}",
+                    "password": f"{{{{ prefect.variables.{db_password_name} }}}}",
+                    "env_secret": "{{ $SECRET_ENV_VAR }}",
+                    "id": "failing-step-with-secrets",
+                }
+            }
+        ]
+
+        with pytest.raises(StepExecutionError):
+            await run_steps(steps, {})
+
+        assert AssertingEventsClient.last
+        events = [
+            e
+            for client in AssertingEventsClient.all
+            if hasattr(client, "events")
+            for e in client.events
+            if f"prefect.flow-run.{flow_run_id}" in str(e.resource)
+        ]
+        assert len(events) == 1
+        event = events[0]
+        assert event.event == "prefect.flow-run.pull-step.failed"
+
+        payload = event.payload
+        assert payload["index"] == 0
+        assert payload["id"] == "failing-step-with-secrets"
+        assert payload["step_name"] == "run_shell_script"
+
+        # Exception info should be present
+        assert payload["exception_type"] == "RuntimeError"
+        assert payload["exception_message"] == "step execution failed"
+
+        # Inputs should still contain unrendered template strings
+        step_inputs = payload["inputs"]
+        assert (
+            step_inputs["api_key"] == f"{{{{ prefect.blocks.secret.{api_key_name} }}}}"
+        )
+        assert (
+            step_inputs["password"]
+            == f"{{{{ prefect.variables.{db_password_name} }}}}"
+        )
+        assert step_inputs["env_secret"] == "{{ $SECRET_ENV_VAR }}"
+
+        # Resolved secret values must NOT appear anywhere in the payload
+        assert "my-secret-api-key" not in str(payload)
+        assert "secret-password" not in str(payload)
+        assert "super-secret-value" not in str(payload)
+
+    @pytest.mark.usefixtures("clean_asserting_events_client")
     async def test_run_steps_includes_deployment_as_related_resource(
         self, monkeypatch: pytest.MonkeyPatch
     ):

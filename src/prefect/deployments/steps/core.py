@@ -276,6 +276,7 @@ async def run_steps(
                 deployment=deployment,
                 flow_run=flow_run,
                 logger=logger,
+                exception=exc,
             )
             raise StepExecutionError(f"Encountered error while running {fqn}") from exc
 
@@ -296,6 +297,7 @@ async def _emit_pull_step_event(
     deployment: Any | None = None,
     flow_run: Any | None = None,
     logger: Any | None = None,
+    exception: BaseException | None = None,
 ) -> None:
     # Get flow_run_id from flow_run param or environment
     flow_run_id = None
@@ -334,7 +336,17 @@ async def _emit_pull_step_event(
                         }
                     ),
                     related=related,
-                    payload=serialized_step,
+                    payload={
+                        **serialized_step,
+                        **(
+                            {
+                                "exception_type": type(exception).__name__,
+                                "exception_message": str(exception),
+                            }
+                            if exception is not None
+                            else {}
+                        ),
+                    },
                 )
             )
     except Exception:
