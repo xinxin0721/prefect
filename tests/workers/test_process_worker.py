@@ -2,7 +2,7 @@ import sys
 import uuid
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import anyio.abc
@@ -763,3 +763,75 @@ async def test_submit_adhoc_run_passes_worker_id_for_attribution(
     assert len(prepare_calls) == 1
     assert prepare_calls[0]["worker_id"] == worker.backend_id
     assert prepare_calls[0]["worker_name"] == worker.name
+
+
+async def test_start_preserves_exception_when_aenter_fails():
+    """When __aenter__ fails, start() should propagate the original error,
+    not an UnboundLocalError from accessing an unassigned worker variable.
+    stop_client_metrics_server must still be called, and the 'stopped'
+    printer message must not be emitted (worker was never assigned)."""
+    worker = ProcessWorker(work_pool_name="test-pool")
+    original_error = RuntimeError("aenter boom")
+
+    async def failing_aenter(self):
+        raise original_error
+
+    with (
+        patch.object(ProcessWorker, "__aenter__", failing_aenter),
+        patch(
+            "prefect.workers.process.stop_client_metrics_server"
+        ) as mock_stop_metrics,
+    ):
+        mock_printer = MagicMock()
+
+        with pytest.raises(RuntimeError, match="aenter boom") as exc_info:
+            await worker.start(printer=mock_printer)
+
+        assert exc_info.value is original_error
+
+        mock_stop_metrics.assert_called_once()
+
+        stopped_calls = [
+            c for c in mock_printer.call_args_list if "stopped" in str(c)
+        ]
+        assert len(stopped_calls) == 0
+
+
+async def test_start_preserves_exception_when_sync_with_backend_fails():
+    """When sync_with_backend fails after __aenter__ succeeds, start()
+    should propagate the original error.  Because the worker variable
+    was already assigned, the 'stopped' printer message should still
+    appear, and stop_client_metrics_server must be called."""
+    worker = ProcessWorker(work_pool_name="test-pool")
+    original_error = RuntimeError("sync boom")
+
+    async def mock_aenter(self):
+        return self
+
+    async def mock_aexit(self, *args):
+        pass
+
+    async def failing_sync(self):
+        raise original_error
+
+    with (
+        patch.object(ProcessWorker, "__aenter__", mock_aenter),
+        patch.object(ProcessWorker, "__aexit__", mock_aexit),
+        patch.object(ProcessWorker, "sync_with_backend", failing_sync),
+        patch(
+            "prefect.workers.process.stop_client_metrics_server"
+        ) as mock_stop_metrics,
+    ):
+        mock_printer = MagicMock()
+
+        with pytest.raises(RuntimeError, match="sync boom") as exc_info:
+            await worker.start(printer=mock_printer)
+
+        assert exc_info.value is original_error
+
+        mock_stop_metrics.assert_called_once()
+
+        stopped_calls = [
+            c for c in mock_printer.call_args_list if "stopped" in str(c)
+        ]
+        assert len(stopped_calls) == 1
