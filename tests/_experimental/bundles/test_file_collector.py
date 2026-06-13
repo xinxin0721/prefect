@@ -854,6 +854,49 @@ class TestFileCollectorGlob:
         assert len(result.files) == 1
         assert result.files[0].name == "data.json"
 
+    def test_collect_glob_parent_traversal_raises(self, tmp_path):
+        """Test that ../*.py glob pattern raises PathValidationError."""
+        (tmp_path / "file.py").write_text("# file")
+
+        collector = FileCollector(tmp_path)
+        with pytest.raises(PathValidationError, match="traversal"):
+            collector.collect(["../*.py"])
+
+    def test_collect_glob_absolute_path_raises(self, tmp_path):
+        """Test that /tmp/*.py glob pattern raises PathValidationError."""
+        collector = FileCollector(tmp_path)
+        with pytest.raises(PathValidationError, match="[Aa]bsolute"):
+            collector.collect(["/tmp/*.py"])
+
+    def test_collect_glob_within_base_dir_works(self, tmp_path):
+        """Test that **/*.py and data/*.json globs within base_dir work."""
+        # Setup: create nested .py files
+        (tmp_path / "main.py").write_text("# main")
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (sub / "helper.py").write_text("# helper")
+
+        # Setup: create data/*.json files
+        data = tmp_path / "data"
+        data.mkdir()
+        (data / "a.json").write_text("{}")
+        (data / "b.json").write_text("{}")
+
+        collector = FileCollector(tmp_path)
+
+        # **/*.py should find all .py files
+        result = collector.collect(["**/*.py"])
+        py_names = {f.name for f in result.files}
+        assert py_names == {"main.py", "helper.py"}
+        assert result.warnings == []
+
+        # data/*.json should find json files in data/
+        collector2 = FileCollector(tmp_path)
+        result2 = collector2.collect(["data/*.json"])
+        json_names = {f.name for f in result2.files}
+        assert json_names == {"a.json", "b.json"}
+        assert result2.warnings == []
+
 
 class TestFileCollectorNegation:
     """Tests for FileCollector negation pattern support."""

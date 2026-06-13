@@ -340,7 +340,13 @@ class FileCollector:
 
         Returns:
             List of collected file paths matching the pattern.
+
+        Raises:
+            PathValidationError: If pattern fails validation (traversal, absolute, etc.)
         """
+        # Validate the glob pattern before scanning
+        self._validate_glob_pattern(pattern)
+
         # Compile the pattern using gitignore-style matching
         spec = pathspec.PathSpec.from_lines("gitwildmatch", [pattern])
 
@@ -406,6 +412,38 @@ class FileCollector:
                 return True
 
         return False
+
+    def _validate_glob_pattern(self, pattern: str) -> None:
+        """
+        Validate a glob pattern before scanning.
+
+        Reuses path input validation for absolute/empty/whitespace/null-byte
+        checks and additionally rejects patterns containing parent directory
+        traversal components (``..``).
+
+        Args:
+            pattern: Glob pattern to validate.
+
+        Raises:
+            PathValidationError: If the pattern is absolute, empty, contains
+                null bytes, or attempts parent directory traversal.
+        """
+        # Reuse existing input validation (empty, whitespace, null byte, absolute)
+        validate_path_input(pattern)
+
+        # Reject parent directory traversal components
+        # Normalize separators so Windows-style paths are caught too
+        normalized = normalize_path_separator(pattern)
+        if ".." in normalized.split("/"):
+            raise PathValidationError(
+                input_path=pattern,
+                resolved_path=None,
+                error_type="traversal",
+                message=(
+                    f"Glob pattern attempts parent directory traversal: {pattern!r}"
+                ),
+                suggestion="Use patterns within the flow file's directory",
+            )
 
     def _validate_file_path(self, file_path: Path) -> Path | None:
         """
